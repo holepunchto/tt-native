@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <bare.h>
+#include <errno.h>
 #include <js.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -7,6 +8,10 @@
 #include <tt.h>
 #include <utf.h>
 #include <uv.h>
+
+#ifndef _WIN32
+#include <termios.h>
+#endif
 
 typedef struct {
   tt_pty_t pty;
@@ -21,6 +26,13 @@ typedef struct {
 
   bool exited;
   bool exiting;
+
+#ifndef _WIN32
+  // The handle closes shortly after exit, so its attributes are snapshotted
+  // then rather than read live, to stay available afterwards regardless.
+  bool has_attributes;
+  struct termios attributes;
+#endif
 
   js_deferred_teardown_t *teardown;
 } tt_js_pty_t;
@@ -154,6 +166,12 @@ tt_js__on_exit(tt_pty_t *handle, int64_t exit_status, int term_signal) {
   tt_js_pty_t *pty = (tt_js_pty_t *) handle;
 
   pty->exited = true;
+
+#ifndef _WIN32
+  // Taken before closing, and before the JS callback runs any user code, so
+  // it reflects the terminal exactly as the child left it.
+  pty->has_attributes = tcgetattr(pty->pty.replica, &pty->attributes) == 0;
+#endif
 
   if (pty->exiting) {
     tt_pty_close(handle, tt_js__on_close);
@@ -383,6 +401,10 @@ tt_js_pty_spawn(js_env_t *env, js_callback_info_t *info) {
   pty->exited = false;
   pty->exiting = false;
 
+#ifndef _WIN32
+  pty->has_attributes = false;
+#endif
+
   err = js_create_reference(env, argv[7], 1, &pty->ctx);
   assert(err == 0);
 
@@ -576,6 +598,86 @@ tt_js_pty_get_name(js_env_t *env, js_callback_info_t *info) {
   return result;
 }
 
+// The terminal's current settings, as the flag words of its termios. Live
+// while the process is running, snapshotted as of exit afterwards.
+static js_value_t *
+tt_js_pty_get_attributes(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 1;
+  js_value_t *argv[1];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  assert(argc == 1);
+
+  tt_js_pty_t *pty;
+  err = js_get_typedarray_info(env, argv[0], NULL, (void **) &pty, NULL, NULL, NULL);
+  assert(err == 0);
+
+#ifdef _WIN32
+  (void) pty;
+
+  err = js_throw_error(env, "ENOTSUP", "Attributes are not supported on Windows");
+  assert(err == 0);
+
+  return NULL;
+#else
+  struct termios attr;
+
+  if (pty->exited) {
+    if (!pty->has_attributes) {
+      err = js_throw_error(env, "EBADF", "Terminal attributes were not available at exit");
+      assert(err == 0);
+
+      return NULL;
+    }
+
+    attr = pty->attributes;
+  } else {
+    int res = tcgetattr(pty->pty.replica, &attr);
+
+    if (res < 0) {
+      int status = uv_translate_sys_error(errno);
+
+      err = js_throw_error(env, uv_err_name(status), uv_strerror(status));
+      assert(err == 0);
+
+      return NULL;
+    }
+  }
+
+  js_value_t *result;
+  err = js_create_array_with_length(env, 4, &result);
+  assert(err == 0);
+
+  js_value_t *field;
+
+  err = js_create_uint32(env, (uint32_t) attr.c_iflag, &field);
+  assert(err == 0);
+  err = js_set_element(env, result, 0, field);
+  assert(err == 0);
+
+  err = js_create_uint32(env, (uint32_t) attr.c_oflag, &field);
+  assert(err == 0);
+  err = js_set_element(env, result, 1, field);
+  assert(err == 0);
+
+  err = js_create_uint32(env, (uint32_t) attr.c_cflag, &field);
+  assert(err == 0);
+  err = js_set_element(env, result, 2, field);
+  assert(err == 0);
+
+  err = js_create_uint32(env, (uint32_t) attr.c_lflag, &field);
+  assert(err == 0);
+  err = js_set_element(env, result, 3, field);
+  assert(err == 0);
+
+  return result;
+#endif
+}
+
 static js_value_t *
 tt_js_exports(js_env_t *env, js_value_t *exports) {
   int err;
@@ -612,6 +714,7 @@ tt_js_exports(js_env_t *env, js_value_t *exports) {
   V("resize", tt_js_pty_resize)
   V("kill", tt_js_pty_kill)
   V("getName", tt_js_pty_get_name)
+  V("getAttributes", tt_js_pty_get_attributes)
 #undef V
 
   return exports;

@@ -150,6 +150,14 @@ class PTY extends Duplex {
   get name() {
     return binding.getName(this._handle)
   }
+
+  // The terminal's current settings, as the flag words of its termios. Live
+  // while the process is running, a snapshot of them at exit afterwards.
+  attributes() {
+    const [iflag, oflag, cflag, lflag] = binding.getAttributes(this._handle)
+
+    return { iflag, oflag, cflag, lflag }
+  }
 }
 
 exports.spawn = function spawn(file, args, opts) {
